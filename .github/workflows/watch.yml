@@ -1,0 +1,48 @@
+name: VT seat watcher
+
+on:
+  schedule:
+    # GitHub treats this as "about every 5 minutes"; busy periods can delay runs.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "status = show what the bot sees, test-alert = send a test alert, check = normal run"
+        type: choice
+        default: status
+        options: [status, test-alert, check]
+
+permissions:
+  contents: write          # lets the bot commit state.json when a seat opens/closes
+
+concurrency:
+  group: seat-watcher
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run watcher
+        env:
+          CRNS: ${{ vars.CRNS }}
+          VT_TERM: ${{ vars.VT_TERM }}
+          CAMPUSES: ${{ vars.CAMPUSES }}
+          PHONE: ${{ secrets.PHONE }}
+          TEXTBELT_KEY: ${{ secrets.TEXTBELT_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python3 watcher.py "${{ inputs.mode || 'check' }}"
+
+      - name: Save state
+        if: ${{ !cancelled() && (inputs.mode || 'check') == 'check' }}
+        run: |
+          if [ -n "$(git status --porcelain state.json)" ]; then
+            git config user.name "seat-watcher"
+            git config user.email "seat-watcher@users.noreply.github.com"
+            git add state.json
+            git commit -m "Update seat state"
+            git push
+          fi
