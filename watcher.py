@@ -1,10 +1,12 @@
- #!/usr/bin/env python3
+#!/usr/bin/env python3
 """Watch Virginia Tech Timetable sections and alert your phone when a seat opens.
 
-Usage: python3 watcher.py [check|status|test-alert]
-  check     (default) look at every CRN, notify on closed -> open, save state.json
-  status    print what the script sees for each CRN; sends nothing, saves nothing
-  test-alert  send one test notification to confirm your phone alerts work
+Usage: python3 watcher.py [check|status|loop [seconds]|test-alert]
+  check       (default; what GitHub Actions runs) one pass, alert on closed -> open, save state.json
+  status      one pass that only prints what the script sees; sends nothing, saves nothing
+  loop [sec]  keep checking every [sec] seconds (default 30, minimum 15) until you press Ctrl+C.
+              Meant for your own computer; remembers seats in state.local.json
+  test-alert  send one test alert to confirm your phone notifications work
 
 Configuration (environment variables; the workflow fills these in):
   CRNS          CRNs to watch, separated by commas/spaces        (required)
@@ -12,9 +14,11 @@ Configuration (environment variables; the workflow fills these in):
   CAMPUSES      campus codes to search: 0=Blacksburg, 10=Virtual (default "0")
   NTFY_TOPIC    your private ntfy.sh topic: free push alerts to the ntfy phone app
   PHONE, TEXTBELT_KEY   optional paid SMS through textbelt.com
+  WATCHER_DEBUG set to 1 to print a snippet of VT's reply when a CRN isn't found
 """
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -23,8 +27,9 @@ import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
-TIMETABLE_URL = "https://apps.es.vt.edu/ssb/HZSKVTSC.P_ProcRequest"
+TIMETABLE_URL = "https://selfservice.banner.vt.edu/ssb/HZSKVTSC.P_ProcRequest"
 STATE_FILE = Path("state.json")
+LOCAL_STATE_FILE = Path(os.environ.get("STATE_FILE") or "state.local.json")
 USER_AGENT = "vt-seat-watcher/1.0 (personal course-registration helper)"
 
 TERM = os.environ.get("VT_TERM") or "202701"
@@ -34,12 +39,25 @@ CRNS = list(dict.fromkeys(re.findall(r"\d{5}", os.environ.get("CRNS", ""))))
 
 # ---------------------------------------------------------------- HTTP
 
+class _FollowPostRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib won't re-send a POST after a 307/308 redirect; do it ourselves."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if code in (307, 308):
+            return urllib.request.Request(newurl, data=req.data, headers=dict(req.headers),
+                                          method=req.get_method())
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_FollowPostRedirects)
+
+
 def http_post(url, fields, headers=None, tries=3):
     body = urllib.parse.urlencode(fields).encode()
     req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT, **(headers or {})})
     for attempt in range(tries):
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with _opener.open(req, timeout=30) as resp:
                 return resp.read().decode("utf-8", "replace")
         except Exception:
             if attempt == tries - 1:
@@ -92,7 +110,11 @@ def query(crn, campus, open_only):
         raise RuntimeError("timetable rejected the request (check VT_TERM / CAMPUSES)")
     if "NO SECTIONS FOUND" in html.upper() or "problem with your request" in html:
         return None
-    return find_section(html, crn)
+    row = find_section(html, crn)
+    if row is None and os.environ.get("WATCHER_DEBUG"):
+        text = " ".join(re.sub(r"<[^>]+>", " ", html).split())
+        print(f"[debug] {crn} campus={campus} open_only={open_only}: got {len(html)} bytes: {text[:400]}")
+    return row
 
 
 def locate(crn):
@@ -151,29 +173,22 @@ def notify(msg):
 
 # ---------------------------------------------------------------- State
 
-def load_state():
+def load_state(path):
     try:
-        return json.loads(STATE_FILE.read_text())
+        return json.loads(path.read_text())
     except (FileNotFoundError, ValueError):
         return {}
 
 
-def save_state(state):
-    STATE_FILE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+def save_state(state, path):
+    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 # ---------------------------------------------------------------- Main
 
-def main():
-    mode = sys.argv[1] if len(sys.argv) > 1 else "check"
-    if mode == "test-alert":
-        sys.exit(0 if notify("Test: your VT seat watcher can reach you.") else 1)
-    if not CRNS:
-        sys.exit("Set the CRNS repository variable, e.g. 17767, 12345")
-
-    verbose = mode == "status"      # keep scheduled-run logs free of course details
-    state, failures, open_count = load_state(), 0, 0
-
+def check_all(state, notify_on, verbose):
+    """One pass over every CRN. Returns (results, failures); results = [(crn, label, is_open)]."""
+    results, failures = [], 0
     for crn in CRNS:
         entry = state.setdefault(crn, {})
         try:
@@ -183,7 +198,7 @@ def main():
                     entry["missing"] = entry.get("missing", 0) + 1
                     print(f"{crn}: not found for term {TERM}, campuses {CAMPUSES}" if verbose
                           else f"a CRN was not found (miss #{entry['missing']})")
-                    if mode == "check" and entry["missing"] == 3:
+                    if notify_on and entry["missing"] == 3:
                         notify(f"VT seat watcher: CRN {crn} not found for term {TERM}. "
                                "Check the CRN and VT_TERM.")
                     continue
@@ -191,13 +206,11 @@ def main():
                 entry.pop("missing", None)
             is_open = query(crn, entry["campus"], open_only=True) is not None
         except Exception as exc:
-            print(f"lookup failed ({exc}); will retry next run")
+            print(f"lookup failed ({exc}); will retry next pass")
             continue
 
-        open_count += is_open
-        if verbose:
-            print(f"{crn} {entry['label']}: {'OPEN' if is_open else 'full'} (campus {entry['campus']})")
-        if mode == "check":
+        results.append((crn, entry["label"], is_open))
+        if notify_on:
             if is_open and entry.get("open") is not True:
                 if notify(f"VT seat open: {entry['label']} (CRN {crn}). Add it in Hokie SPA now."):
                     entry["open"] = True      # only mark as announced once the alert really went out
@@ -206,10 +219,49 @@ def main():
             elif not is_open:
                 entry["open"] = False
         time.sleep(1.5)                       # be polite to the registrar's server
+    return results, failures
 
-    if mode == "check":
-        save_state(state)
-    print(f"checked {len(CRNS)} CRN(s); {open_count} open")
+
+def run_loop(interval):
+    state = load_state(LOCAL_STATE_FILE)
+    print(f"Watching {len(CRNS)} CRN(s) for term {TERM} every {interval}s. Press Ctrl+C to stop.")
+    try:
+        while True:
+            results, failures = check_all(state, notify_on=True, verbose=True)
+            save_state(state, LOCAL_STATE_FILE)
+            line = " | ".join(f"{crn} {'OPEN' if is_open else 'full'}" for crn, _, is_open in results)
+            note = f"  (!) {failures} alert(s) failed, will retry" if failures else ""
+            print(f"[{time.strftime('%H:%M:%S')}] {line or 'no results'}{note}", flush=True)
+            time.sleep(interval + random.uniform(0, 3))
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "check"
+    if mode == "test-alert":
+        sys.exit(0 if notify("Test: your VT seat watcher can reach you.") else 1)
+    if mode not in ("check", "status", "loop"):
+        sys.exit("Usage: python3 watcher.py [check|status|loop [seconds]|test-alert]")
+    if not CRNS:
+        sys.exit("Set the CRNS variable, e.g. 17767, 12345")
+
+    if mode == "loop":
+        try:
+            interval = int(sys.argv[2]) if len(sys.argv) > 2 else 30
+        except ValueError:
+            sys.exit("Usage: python3 watcher.py loop [seconds]")
+        run_loop(max(15, interval))
+        return
+
+    state = load_state(STATE_FILE)
+    results, failures = check_all(state, notify_on=(mode == "check"), verbose=(mode == "status"))
+    if mode == "status":                      # scheduled-run logs stay free of course details
+        for crn, label, is_open in results:
+            print(f"{crn} {label}: {'OPEN' if is_open else 'full'} (campus {state[crn]['campus']})")
+    else:
+        save_state(state, STATE_FILE)
+    print(f"checked {len(CRNS)} CRN(s); {sum(is_open for _, _, is_open in results)} open")
     sys.exit(1 if failures else 0)
 
 
